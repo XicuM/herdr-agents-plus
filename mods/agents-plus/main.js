@@ -2,7 +2,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, exec, hc, checking } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, exec, hc, checking, notify } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -23,6 +23,44 @@ function closePane(id) {
   if ((p.status || p.program?.agent) && space?.tabs.length === 1 && space.tabs[0].panes === 1)
     run("pane.split", { direction: "right", pane: p.pane });
   run("pane.close", { pane: p.pane });
+}
+
+const newId = (kind) => kind + Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+
+async function until(cx, done) {
+  for (let i = 0; i < 100; i++) {
+    if (done()) return;
+    await cx.sleep(50);
+  }
+  throw new Error("Herdr took too long to answer");
+}
+
+// Moves a tab, its terminals still running, to a space on its machine (null: a new one).
+// tab.move stays inside a space. A terminal without a pane shows up where its
+// herdr.space / herdr.tab labels say, so park it, then label it; labels on a terminal
+// that still has a pane are ignored, hence the wait between the two.
+async function moveTab(cx, from, tab, to) {
+  const prefix = from.machine ? `${from.machine}/` : "";
+  const local = (id) => id.slice(prefix.length);
+  const space = to ?? prefix + newId("sp");
+  const id = prefix + newId("tb");
+  const shown = focused()?.tab === tab.id;
+  const moving = panes().filter((p) => p.tab === tab.id && p.terminal).map((p) => p.terminal);
+  try {
+    for (const terminal of moving) run("terminal.park", { terminal });
+    await until(cx, () => !panes().some((p) => moving.includes(p.terminal)));
+    for (const terminal of moving) {
+      const r = await hc(["label", terminal, `herdr.space=${local(space)}`, `herdr.tab=${local(id)}`]);
+      if (r.code !== 0) throw new Error(r.stderr.trim());
+    }
+    await until(cx, () => moving.every((x) => panes().some((p) => p.terminal === x && p.tab === id)));
+    if (tab.named) run("tab.rename", { id, name: tab.name });
+    if (shown) run("tab.select", { id });
+  } catch (e) {
+    // Never leave a running terminal without a pane.
+    for (const terminal of moving) if (!panes().some((p) => p.terminal === terminal)) run("terminal.keep", { terminal });
+    notify({ title: "Couldn't move the tab", body: String(e.message ?? e), level: "error" });
+  }
 }
 
 const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
@@ -102,7 +140,7 @@ function icon(p, size, color) {
 
 export default class Agents extends View {
   init(_props, cx) {
-    if (props()?.sortMenu || props()?.agentMenu) return;
+    if (props()?.sortMenu || props()?.agentMenu || props()?.tabMenu || props()?.moveMenu) return;
     this.folded = new Set();
     // Each agent's last state and when it changed (ms), kept across restarts.
     try { this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}"); } catch { this.changed = {}; }
@@ -244,7 +282,7 @@ export default class Agents extends View {
 
   // Right-click on an agent: like the spaces menu. Close ends the agent's pane, or a sub-agent's terminal.
   menu(address) {
-    openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 160, props: { agentMenu: address } });
+    openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 200, props: { agentMenu: address } });
   }
 
   agentMenu(t) {
@@ -255,16 +293,33 @@ export default class Agents extends View {
       ...(a ? [
         [a.pinned ? "Unpin" : "Pin to the top", a.pinned ? "pin-off" : "pin", ["terminal.pin", { terminal: address, pinned: !a.pinned }]],
         ["Rename tab", "square-pen", ["tab.rename", { id: a.tab }]],
+        ["Move tab to\u2026", "layers", ["move", { tab: a.tab }]],
       ] : []),
       ["Close", "x", a ? ["pane.close", { pane: a.pane }] : ["terminal.kill", { terminal: address }]],
     ];
+    return this.itemMenu(t, items);
+  }
+
+  // For a tab bar's right-click: Herdr's own tab menu, plus the move.
+  tabMenu(t) {
+    const id = props().tabMenu;
+    const space = spaces().find((s) => s.tabs.some((x) => x.id === id));
+    return this.itemMenu(t, [
+      ["Rename", "square-pen", ["tab.rename", { id }]],
+      ["New tab", "plus", ["tab.new", { space: space?.id }]],
+      ...(panes().some((p) => p.tab === id && p.terminal) ? [["Move tab to\u2026", "layers", ["move", { tab: id }]]] : []),
+      ["Close", "x", ["tab.close", { id }]],
+    ]);
+  }
+
+  itemMenu(t, items) {
     return v_flex()
       .w_full()
       .p(5)
       .bg(t.popover)
       .text_size(12.8)
       .children(items.map(([label, icon, [command, args]], i) => v_flex()
-        .when(command === "pane.close" || command === "terminal.kill", (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+        .when(command === "pane.close" || command === "tab.close" || command === "terminal.kill", (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
         .child(h_flex()
           .id(`am-${i}`)
           .h(31)
@@ -276,10 +331,48 @@ export default class Agents extends View {
           .hover((el) => el.bg(t.hover))
           .on_click(() => {
             closeOverlay(props().overlay);
-            command === "pane.close" ? closePane(args.pane) : run(command, args);
+            if (command === "move") openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 360, props: { moveMenu: args.tab } });
+            else command === "pane.close" ? closePane(args.pane) : run(command, args);
           })
           .child(svg(`mods/workspace-chrome/${icon}.svg`).size(14).flex_none().text_color(t.muted))
           .child(div().flex_1().child(label)))));
+  }
+
+  // The spaces a tab can move to: the others on its machine, or a new one.
+  moveMenu(t) {
+    const from = spaces().find((s) => s.tabs.some((x) => x.id === props().moveMenu));
+    const tab = from?.tabs.find((x) => x.id === props().moveMenu);
+    const rows = tab ? [...spaces().filter((s) => s.id !== from.id && s.machine === from.machine), { id: null, name: "New space" }] : [];
+    return v_flex()
+      .id("move-menu")
+      .w_full()
+      .max_h(350)
+      .overflow_y_scroll()
+      .p(5)
+      .bg(t.popover)
+      .text_size(12.8)
+      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Move tab to"))
+      .children(rows.map((s) => h_flex()
+        .id(`mv-${s.id ?? "new"}`)
+        .h(31)
+        .flex_none()
+        .px(8)
+        .gap(9)
+        .rounded(7)
+        .items_center()
+        .text_color(t.foreground)
+        .hover((el) => el.bg(t.hover))
+        .on_click((_e, cx) => {
+          if (this.moving) return;
+          this.moving = true;
+          // The popup closes last: its tasks stop with it.
+          cx.spawn(async (cx) => {
+            await moveTab(cx, from, tab, s.id);
+            closeOverlay(props().overlay);
+          });
+        })
+        .child(svg(`mods/workspace-chrome/${s.id ? "layers" : "plus"}.svg`).size(14).flex_none().text_color(t.muted))
+        .child(div().flex_1().truncate().child(s.name))));
   }
 
   peek(addr) {
@@ -342,6 +435,8 @@ export default class Agents extends View {
     const t = { ...theme(), monitoring: "#89dceb" };
     if (props()?.sortMenu) return this.sortMenu(t);
     if (props()?.agentMenu) return this.agentMenu(t);
+    if (props()?.tabMenu) return this.tabMenu(t);
+    if (props()?.moveMenu) return this.moveMenu(t);
     const collapsed = narrow();
     const sort = sortOf();
     const all = terminals().map((k) => (this.busy?.has(k.address) ? { ...k, busy: true } : k));

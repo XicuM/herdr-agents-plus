@@ -1,6 +1,6 @@
 # Agents Plus
 
-Herdr's agents list, plus more. Right-click any agent to open, pin, rename or close it, as you can a space. A new **Monitoring** state shows the agents whose turn is over but whose work isn't: Claude Code's background shells, or a command OpenCode left running while it says idle, so they no longer look idle. And herdr-mobile's Alt keys: Alt+↑/↓ steps through agents, Alt+X closes a pane, Alt+W closes a tab, Alt+J/K scroll.
+Herdr's agents list, plus more. Right-click any agent to open, pin, rename or close it, as you can a space, or to move its tab to another space while it keeps running. A new **Monitoring** state shows the agents whose turn is over but whose work isn't: Claude Code's background shells, or a command OpenCode left running while it says idle, so they no longer look idle. And herdr-mobile's Alt keys: Alt+↑/↓ steps through agents, Alt+X closes a pane, Alt+W closes a tab, Alt+J/K scroll.
 
 ![Agents Plus](preview.png)
 
@@ -11,6 +11,7 @@ Herdr's agents list, plus more. Right-click any agent to open, pin, rename or cl
   - **Open** (`terminal.svg`)
   - **Pin to the top** / **Unpin** (`pin.svg` / `pin-off.svg`), agents only
   - **Rename tab** (`square-pen.svg`), agents only
+  - **Move tab to…** (`layers.svg`), agents only: a second popup lists the other spaces on the agent's machine, then **New space** (`plus.svg`)
   - a 1px `border` divider, then **Close** (`x.svg`)
 
 ## How it behaves
@@ -19,7 +20,9 @@ Herdr's agents list, plus more. Right-click any agent to open, pin, rename or cl
 - **Open** focuses the agent's pane; for a sub-agent without a pane it peeks at it (`terminal.peek`).
 - **Pin** toggles `terminal.pin`, as the row's pin button does.
 - **Rename tab** runs `tab.rename` on the agent's tab; Herdr asks for the name.
+- **Move tab to…** moves the agent's whole tab, splits included, without restarting anything. The tab keeps its name if someone named it, and stays shown if it was. A space left without tabs closes. The agent's working folder doesn't change.
 - **Close** closes the agent's pane and ends its terminal (`pane.close`), with no confirmation; on a sub-agent it ends that terminal and its sub-agents (`terminal.kill`). Closing a tab's last pane can close the tab; closing the only agent pane left in a space puts a shell in its place first, so the space stays (as the herdr TUI did).
+- **On tabs too**: a tab bar's right-click can open the same style of menu for a tab: **Rename**, **New tab**, **Move tab to…** (only if the tab has a terminal), a divider, **Close**.
 - Clicking an item closes the popup first, then runs it. Esc or a click outside closes it.
 - The keys (`keys.json`), as in herdr-mobile:
 
@@ -40,12 +43,14 @@ Herdr's agents list, plus more. Right-click any agent to open, pin, rename or cl
 ## Built from
 
 - **One mod**, `mods/agents-plus/`: a clone of Herdr's shipped `agents` mod (`mod.clone {name: "agents", as: "agents-plus"}`, version 0.1.16) with these changes:
-  - `menu(address)` opens itself as a popup: `openOverlay({mod: "agents-plus", kind: "popup", width: 200, height: 160, props: {agentMenu: address}})`, the way the shipped mod opens its sort popup (`props: {sortMenu: true}`).
-  - `init` returns early for `agentMenu` copies as for `sortMenu`; `render` draws `agentMenu(t)` for them.
+  - `menu(address)` opens itself as a popup: `openOverlay({mod: "agents-plus", kind: "popup", width: 200, height: 200, props: {agentMenu: address}})`, the way the shipped mod opens its sort popup (`props: {sortMenu: true}`).
+  - `moveTab(cx, from, tab, to)`: Herdr's `tab.move` stays inside a space, so it runs `terminal.park` on each of the tab's terminals, waits until none has a pane, sets `herdr.space` / `herdr.tab` with `hc label` (ids without the `<machine>/` prefix; an unknown id makes a new tab or space), waits for the panes, then restores the name. On failure it runs `terminal.keep` on any terminal left without a pane and posts an error. `moveMenu(t)` draws the list for `props: {moveMenu: <tab id>}` copies and closes its popup last, since its tasks stop with it.
+  - `init` returns early for `agentMenu`, `tabMenu` and `moveMenu` copies as for `sortMenu`; `render` draws `agentMenu(t)` for them.
   - `.on_mouse_down("right", () => this.menu(address))` on the expanded row, the collapsed row and the sub-agent row.
   - The sort popup's `openOverlay` names `agents-plus` (done by `mod.clone`).
   - Monitoring: `RANK.monitoring = 1.5`, `SECTION`/`SECTION_STATUS` entries for `1.5`, and in `render` the `agents()` list mapped to `status: "monitoring"` for addresses whose `terminals()` entry matches (`monitoring(k)`: a `done`/`idle` agent with a `records` entry still `working`, or a `working` one whose `report.msg` matches `/still running/i`, or a `done`/`idle` one marked `busy`); `kidStatus` does the same for sub-agents without a pane. `t` is `{ ...theme(), monitoring: "#89dceb" }`, so `t[status]` colors headers and fold counts; `status()` draws the spinner for it.
   - In `init`, one `cx.spawn` task loops on `nextCommand()` and handles `"close"` with `closePane()`.
+- **The tab bar** (optional): Herdr's shipped `menu` mod can't take new items, so in a cloned tab bar mod (`mod.clone {name: "tabs"}`) make the tab's right-click run `openOverlay({mod: "agents-plus", kind: "popup", width: 200, height: 170, props: {tabMenu: <tab id>}})`. `tabMenu(t)` draws it with `itemMenu(t, items)`, as `agentMenu(t)` does. Unlike Herdr's tab menu it has no arrow keys or shortcut hints.
 - **The layout**: the `agents` block of the person's personal layout gets `content: {mod: "agents-plus"}` instead of `agents`. On one of Herdr's own layouts, clone it first (`layout.clone`).
 - **`keys.json`**: the table above, merged into the person's keys.
 
@@ -56,6 +61,7 @@ Herdr's agents list, plus more. Right-click any agent to open, pin, rename or cl
   - Busy agents (`scanBusy`, every 5 s while the window is visible and some local non-Claude agent is idle or done): herdr-core puts `HC_TERMINAL_ID=<address>` in the environment of everything started from a terminal, so one `grep -a -o -z '^HC_TERMINAL_ID=…' /proc/[0-9]*/environ` maps processes to terminals and one `ps -eo pid=,stat=,args=` names them. A terminal is busy when a non-zombie process with its id runs that isn't its shell or agent (`hc get <t> --json` `pid` and `foreground.pid`, cached until the agent's pid is gone), a helper named after the agent's binary (`opencode-pty`, `codex app-server`), a shell, anything with `mcp` in its command line, a JS runtime (`node`, `npm`, `npx`, `bun`, `deno`) or a language server. `render` marks those `terminals()` entries `busy: true` before `monitoring(k)` reads them.
 - Monitoring reads Claude Code's own reports (a background shell's `records` entry, or its "still running" wording while working) and, for other local agents, their processes. Don't walk the process tree: OpenCode runs commands in one `opencode serve --service` that the first OpenCode started and every later one shares, so a command sits outside its terminal's tree; the environment still names its terminal. A background job run by a JS runtime, or anything an agent left running on purpose (a dev server), counts the same way: a dev server shows as Monitoring until it stops. Agents on other machines aren't scanned. Space and tab rings and the status bar come from other mods and still say working.
 - Close has no undo and no confirmation.
+- Moving a tab: labels set on a terminal that still has a pane are ignored, so park first and wait. A custom split arrangement and pane names may not survive, and mod panes (a file preview) stay in the old tab.
 - Linux-tested (herdr-app 0.1.16); on macOS, Option+letters type characters on many keyboards.
 
 ## Done when
@@ -65,5 +71,6 @@ Herdr's agents list, plus more. Right-click any agent to open, pin, rename or cl
 - A Claude Code agent whose turn ended with a background shell still running (`hc get <t>` shows `done` with a `records` entry in state `working`) sits under Monitoring with a sky-blue spinner; it returns to Idle when the shell finishes.
 - An OpenCode agent asked to run `sleep 90` in the background and wait ends its turn (`hc get <t>` says `idle`) and sits under Monitoring within 5 s while `sleep` runs; it returns to Idle within 5 s of `sleep` ending.
 - Right-clicking an agent opens the menu at the pointer; each item does what its label says, and the popup closes.
+- **Move tab to…** puts a running agent in the chosen space with the same process id (`hc get <t>`), and **New space** makes one for it.
 - Right-clicking a sub-agent offers Open and Close; Close ends only that sub-agent.
 - Each key in the table does its command; Alt+J/K scroll only while a terminal has focus.
