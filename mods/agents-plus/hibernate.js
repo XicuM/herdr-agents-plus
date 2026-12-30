@@ -1,8 +1,8 @@
 // Hibernation: ends an idle Claude Code, keeps its shell, and types its resume command when
 // the person asks (the pane header's Wake, or its row in the list). The command is a label on the terminal, so it outlives this
-// app and a reboot. Local Claude Code only: its session file says for certain when it's idle.
+// app and a reboot. Only local Claude Code is ended: its session file says for certain when it's idle.
 //
-// After a reboot, a session the agent-resume mod recorded counts as hibernated too, if that
+// After a reboot, a session of any agent the agent-resume mod recorded counts as hibernated too, if that
 // mod's own auto resume is off: each wakes when asked instead of all of them at once.
 
 import { terminals, panes, focused, shared, setShared, hc, exec, readTextFile, home, notify } from "herdr";
@@ -11,26 +11,60 @@ const CMD = "hibernate.cmd", TITLE = "hibernate.title", AT = "hibernate.at";
 const HOURS = "agents-plus.hibernate-hours";
 const REQUEST = "agents-plus.hibernate-request";
 const WAKE = "agents-plus.wake-request";
+// address -> { name, icon, tint, title }, for other mods: a tab bar can show which agent sleeps there.
+const ASLEEP = "agents-plus.asleep";
 export const HOUR_STEPS = [0, 1, 4, 12];
 
 export const hours = () => shared(HOURS) ?? 0;
 export const setHours = (h) => setShared(HOURS, h);
 // From a popup, whose own tasks stop when it closes: the list's copy does the work.
 export const request = (addresses) => setShared(REQUEST, { addresses, at: Date.now() });
-export const requestWake = (address) => setShared(WAKE, { address, at: Date.now() });
+// Wake requests: addresses, when, and (until it runs or fails) what the rows show as waking.
+export const requestWake = (addresses) => {
+  const w = shared(WAKE), now = Date.now();
+  // The list looks every 500 ms: keep a request it may not have seen yet.
+  setShared(WAKE, { addresses: [...new Set([...(now - w?.at < 1000 ? w.addresses ?? [] : []), ...addresses])], at: now });
+};
+export const isWaking = (address) => {
+  const w = shared(WAKE);
+  return Boolean(w?.addresses?.includes(address)) && Date.now() - w.at < 15000;
+};
+
+// The agents agent-resume records. Icons as in Herdr's program table: a hibernated
+// terminal's own `program` is its shell.
+const AGENTS = {
+  claude: { name: "Claude Code", icon: "icons/claude.svg", tint: false, resume: "claude {args} --resume {id}" },
+  codex: { name: "Codex", icon: "icons/codex.svg", tint: false, resume: "codex resume {args} {id}" },
+  agy: { name: "Antigravity", icon: "icons/antigravity.svg", tint: false, resume: "agy {args} --conversation {id}" },
+  opencode: { name: "OpenCode", icon: "icons/opencode.svg", tint: true, resume: "opencode {args} --session {id}" },
+};
 
 const local = (k) => k.state === "live" && !k.address.includes("/");
 export const canHibernate = (k) => local(k) && k.program?.key === "claude" && (k.status === "idle" || k.status === "done");
 
 function command(l) {
   if (l?.[CMD]) return l[CMD];
-  if (l?.["resume.agent"] !== "claude" || shared("agent-resume.config")?.enabled !== false) return null;
+  const agent = AGENTS[l?.["resume.agent"]];
+  if (!agent || shared("agent-resume.config")?.enabled !== false) return null;
   const id = l["resume.session"] ?? "", args = l["resume.args"] ?? "";
-  return /^[0-9a-f-]{36}$/.test(id) && /^[\w.:/= -]*$/.test(args) ? `claude ${args} --resume ${id}`.replace(/\s+/g, " ") : null;
+  if (!/^[\w-]+$/.test(id) || !/^[\w.:/= -]*$/.test(args)) return null;
+  return agent.resume.replace("{args}", args).replace("{id}", id).replace(/\s+/g, " ");
 }
 
+// agent: which one it is; sleepTitle: its conversation, null if unknown; sleepAt: 0 if a restart ended it.
 export const hibernated = (all) => all.filter((k) => local(k) && !k.status && command(k.labels))
-  .map((k) => ({ ...k, sleepTitle: k.labels[TITLE] || k.labels.where || k.address, sleepAt: Number(k.labels[AT]) || 0 }));
+  .map((k) => ({
+    ...k,
+    agent: AGENTS[k.labels[CMD] ? "claude" : k.labels["resume.agent"]],
+    sleepTitle: k.labels[TITLE] || shared(ASLEEP)?.[k.address]?.title || null,
+    sleepAt: Number(k.labels[AT]) || 0,
+  }));
+
+// Stops listing it. The conversation stays on disk.
+export const forget = (address) => hc(["label", address, ...[CMD, TITLE, AT, "resume.agent", "resume.session", "resume.pid", "resume.args", "resume.tried"].map((k) => `${k}=`)]);
+
+// The title Claude Code gave a conversation, or the one the person did.
+const TITLES = String.raw`for k in customTitle aiTitle; do grep -ohE '"'$k'":"([^"\\]|\\.)*"' "$HOME"/.claude/projects/*/"$1".jsonl | tail -n 1; done`;
 
 async function get(address) {
   const r = await hc(["get", address, "--json"]);
@@ -83,6 +117,7 @@ export class Hibernator {
     this.skip = skip; // address -> true: never on its own (monitoring)
     this.waking = new Map(); // address -> when its command was typed
     this.clearing = new Set(); // addresses whose labels are being removed
+    this.titles = new Map(); // session -> title, null while unknown
     this.handled = shared(REQUEST)?.at ?? 0;
     this.handledWake = shared(WAKE)?.at ?? 0;
     cx.timer.every(500, (cx) => this.tick(cx));
@@ -101,13 +136,33 @@ export class Hibernator {
     const w = shared(WAKE);
     if (w?.at > this.handledWake) {
       this.handledWake = w.at;
-      this.wake(cx, w.address);
+      for (const address of w.addresses ?? []) this.wake(cx, address);
     }
+    this.publish(cx);
     const r = shared(REQUEST);
     if (r?.at > this.handled && !this.busy) {
       this.handled = r.at;
       this.run(cx, r.addresses, false, 0);
     }
+  }
+
+  publish(cx) {
+    const asleep = {};
+    for (const k of hibernated(terminals())) {
+      const session = k.labels["resume.session"];
+      if (!k.labels[TITLE] && k.labels["resume.agent"] === "claude" && !this.titles.has(session)) {
+        this.titles.set(session, null);
+        cx.spawn(async () => {
+          const line = (await exec("sh", ["-c", TITLES, "sh", session])).stdout.split("\n")[0];
+          if (line) this.titles.set(session, Object.values(JSON.parse(`{${line}}`))[0]);
+        });
+      }
+      asleep[k.address] = { name: k.agent.name, icon: k.agent.icon, tint: k.agent.tint, title: k.labels[TITLE] || this.titles.get(session) || null };
+    }
+    const text = JSON.stringify(asleep);
+    if (text === this.published) return;
+    this.published = text;
+    setShared(ASLEEP, asleep);
   }
 
   auto(cx) {
@@ -153,7 +208,9 @@ export class Hibernator {
       } catch (e) { why = String(e.message ?? e); }
       if (!why) return;
       this.waking.delete(address);
-      notify({ title: "Agent not woken", body: `${k.sleepTitle}: ${why}.`, level: "error" });
+      const w = shared(WAKE);
+      setShared(WAKE, { ...w, addresses: (w?.addresses ?? []).filter((x) => x !== address) });
+      notify({ title: "Agent not woken", body: `${k.sleepTitle ?? k.agent.name}: ${why}.`, level: "error" });
     });
   }
 }

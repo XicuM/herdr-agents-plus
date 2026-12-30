@@ -4,7 +4,7 @@
 import { div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run, terminals, theme, home } from "herdr";
-import { hibernated, requestWake } from "./hibernate.js";
+import { hibernated, isWaking, requestWake } from "./hibernate.js";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -45,7 +45,6 @@ function ago(at) {
 export class Header {
   constructor(cx) {
     this.hovered = false;
-    this.wokenAt = 0;
     cx.timer.every(5000, (cx) => { if (this.asleep()) cx.notify(); });
   }
 
@@ -56,7 +55,7 @@ export class Header {
   banner(k) {
     const pane = props().pane;
     const t = theme();
-    const waking = Date.now() - this.wokenAt < 15000;
+    const waking = isWaking(k.address);
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
@@ -66,9 +65,10 @@ export class Header {
       .bg(t.background)
       .text_size(12.5)
       .on_click(() => run("pane.focus", { pane }))
-      .child(svg("mods/agents-plus/moon.svg").size(14).flex_none().text_color(t.muted))
-      .child(div().flex_none().font_medium().text_color(t.foreground).child(k.sleepAt ? `Hibernated ${ago(k.sleepAt)}` : "Hibernated"))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(k.sleepTitle))
+      .child(icon(k.agent, 14, t.foreground))
+      .child(div().flex_none().font_medium().text_color(t.foreground).child(k.agent.name))
+      .child(div().flex_none().text_color(t.muted).child(`Hibernated ${k.sleepAt ? ago(k.sleepAt) : "before restart"}`))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(k.sleepTitle ?? ""))
       .child(div()
         .id(`ph-wake-${pane}`)
         .flex_none()
@@ -86,10 +86,8 @@ export class Header {
         .on_click((_e, cx) => {
           cx.stop_propagation();
           if (waking) return;
-          this.wokenAt = Date.now();
           run("pane.focus", { pane });
-          requestWake(k.address);
-          cx.notify();
+          requestWake([k.address]);
         })
         .child(waking ? "Waking\u2026" : "Wake"));
   }

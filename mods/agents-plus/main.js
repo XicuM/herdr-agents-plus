@@ -3,7 +3,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, exec, hc, checking, notify } from "herdr";
-import { Hibernator, hibernated, canHibernate, request, hours, setHours, HOUR_STEPS } from "./hibernate.js";
+import { Hibernator, hibernated, canHibernate, request, requestWake, isWaking, forget, hours, setHours, HOUR_STEPS } from "./hibernate.js";
 import { Header } from "./header.js";
 
 function find(node, id) {
@@ -122,6 +122,10 @@ const SORTS = [
   { id: "priority", label: "Priority", icon: "clock" },
   { id: "grouped", label: "Grouped by space", icon: "layers" },
 ];
+// Rows picked with Ctrl+click (one) or Shift+click (a range). Shared, so the menu can end it.
+const SELECTED = "agents-plus.selected";
+const selection = () => shared(SELECTED) ?? [];
+const select = (addresses) => setShared(SELECTED, addresses);
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
 const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1.5: "Monitoring", 1: "Idle" };
 const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working", 1.5: "monitoring" };
@@ -142,7 +146,7 @@ function icon(p, size, color) {
 
 export default class Agents extends View {
   init(_props, cx) {
-    if (props()?.sortMenu || props()?.agentMenu || props()?.tabMenu || props()?.moveMenu) return;
+    if (props()?.sortMenu || props()?.agentMenu || props()?.tabMenu || props()?.moveMenu || props()?.hoursMenu || props()?.manyMenu) return;
     if (props()?.pane) { this.header = new Header(cx); return; }
     this.folded = new Set();
     // Each agent's last state and when it changed (ms), kept across restarts.
@@ -162,6 +166,7 @@ export default class Agents extends View {
     if (checking()) return;
     cx.timer.every(5000, (cx) => this.scanBusy(cx));
     this.hibernator = new Hibernator(cx, monitoring);
+    select([]);
   }
 
   // OpenCode ends its turn, saying idle, while a command it started runs on in a
@@ -282,8 +287,16 @@ export default class Agents extends View {
         })
         .child(svg(`mods/workspace-chrome/${s.icon}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().child(s.label))
-        .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))))
-      .child(div().px(8).pt(8).pb(6).text_size(11).text_color(t.dim).child("Hibernate when idle for"))
+        .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))));
+  }
+
+  hoursMenu(t) {
+    return v_flex()
+      .w_full()
+      .p(5)
+      .bg(t.popover)
+      .text_size(12.8)
+      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Hibernate when idle for"))
       .child(h_flex().px(4).pb(4).gap(2).children(HOUR_STEPS.map((h) => div()
         .id(`hib-${h}`)
         .flex_1()
@@ -300,13 +313,71 @@ export default class Agents extends View {
   }
 
   // Right-click on an agent: like the spaces menu. Close ends the agent's pane, or a sub-agent's terminal.
+  // On one of several selected rows, the menu is for all of them.
   menu(address) {
-    openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 231, props: { agentMenu: address } });
+    const many = selection().length > 1 && selection().includes(address);
+    if (!many) select([]);
+    openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: many ? 169 : 231, props: many ? { manyMenu: true } : { agentMenu: address } });
+  }
+
+  // A row's click: Ctrl or Cmd picks it, Shift picks up to it, else `open`.
+  pick(e, address, open) {
+    const m = e.modifiers, now = selection();
+    if (m?.shift && this.order.includes(this.anchor)) {
+      const [from, to] = [this.order.indexOf(this.anchor), this.order.indexOf(address)].sort((x, y) => x - y);
+      return select(this.order.slice(from, to + 1));
+    }
+    this.anchor = address;
+    if (m?.control || m?.platform || m?.shift) return select(now.includes(address) ? now.filter((x) => x !== address) : [...now, address]);
+    if (now.length) select([]);
+    open();
+  }
+
+  manyMenu(t) {
+    const all = terminals().filter((k) => selection().includes(k.address));
+    const awake = agents().filter((a) => selection().includes(a.address));
+    const asleep = hibernated(all).map((k) => k.address);
+    const idle = all.filter((k) => canHibernate(k) && !monitoring(k)).map((k) => k.address);
+    const unpinned = awake.filter((a) => !a.pinned);
+    const pin = unpinned.length ? unpinned : awake;
+    return this.itemMenu(t, [
+      ...(asleep.length ? [[`Wake ${asleep.length}`, "sun", ["wake", { addresses: asleep }]]] : []),
+      ...(idle.length ? [[`Hibernate ${idle.length}`, "moon", ["hibernate", { addresses: idle }]]] : []),
+      ...(pin.length ? [[`${unpinned.length ? "Pin" : "Unpin"} ${pin.length}`, unpinned.length ? "pin" : "pin-off", ["pin", { addresses: pin.map((a) => a.address), pinned: unpinned.length > 0 }]]] : []),
+      [this.sure ? `Click again to close ${all.length}` : `Close ${all.length}`, "x", ["close", { addresses: all.map((k) => k.address) }]],
+    ]);
+  }
+
+  // One by one: closePane looks at what is left of the space. The popup closes last, as its tasks stop with it.
+  closeMany(cx, addresses) {
+    cx.spawn(async (cx) => {
+      try {
+        for (const address of addresses) {
+          const p = panes().find((x) => x.terminal === address);
+          if (!p) { run("terminal.kill", { terminal: address }); continue; }
+          closePane(p.pane);
+          await until(cx, () => !panes().some((x) => x.pane === p.pane));
+        }
+      } catch (e) {
+        notify({ title: "Couldn't close them all", body: String(e.message ?? e), level: "error" });
+      }
+      select([]);
+      closeOverlay(props().overlay);
+    });
   }
 
   agentMenu(t) {
     const address = props().agentMenu;
     const a = agents().find((x) => x.address === address);
+    const zz = hibernated(terminals()).find((k) => k.address === address);
+    const at = zz && panes().find((p) => p.terminal === address);
+    if (zz) return this.itemMenu(t, [
+      ["Wake", "sun", ["wake", { addresses: [address] }]],
+      ["Open without waking", "terminal", at ? ["pane.focus", { pane: at.pane }] : ["terminal.peek", { terminal: address }]],
+      ...(at ? [["Rename tab", "square-pen", ["tab.rename", { id: at.tab }]]] : []),
+      ["Forget", "minus", ["forget", { address }]],
+      ["Close", "x", at ? ["pane.close", { pane: at.pane }] : ["terminal.kill", { terminal: address }]],
+    ]);
     const items = [
       ["Open", "terminal", a ? ["pane.focus", { pane: a.pane }] : ["terminal.peek", { terminal: address }]],
       ...(a ? [
@@ -314,7 +385,7 @@ export default class Agents extends View {
         ["Rename tab", "square-pen", ["tab.rename", { id: a.tab }]],
         ["Move tab to\u2026", "layers", ["move", { tab: a.tab }]],
       ] : []),
-      ...(terminals().some((k) => k.address === address && canHibernate(k) && !monitoring(k)) ? [["Hibernate", "moon", ["hibernate", { address }]]] : []),
+      ...(terminals().some((k) => k.address === address && canHibernate(k) && !monitoring(k)) ? [["Hibernate", "moon", ["hibernate", { addresses: [address] }]]] : []),
       ["Close", "x", a ? ["pane.close", { pane: a.pane }] : ["terminal.kill", { terminal: address }]],
     ];
     return this.itemMenu(t, items);
@@ -339,7 +410,7 @@ export default class Agents extends View {
       .bg(t.popover)
       .text_size(12.8)
       .children(items.map(([label, icon, [command, args]], i) => v_flex()
-        .when(command === "pane.close" || command === "tab.close" || command === "terminal.kill", (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+        .when(command === "pane.close" || command === "tab.close" || command === "close" || command === "terminal.kill", (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
         .child(h_flex()
           .id(`am-${i}`)
           .h(31)
@@ -349,13 +420,22 @@ export default class Agents extends View {
           .items_center()
           .text_color(t.foreground)
           .hover((el) => el.bg(t.hover))
-          .on_click(() => {
+          .on_click((_e, cx) => {
+            if (command === "close") {
+              if (this.sure === true) { this.sure = "closing"; this.closeMany(cx, args.addresses); }
+              this.sure ??= true;
+              return cx.notify();
+            }
             closeOverlay(props().overlay);
-            if (command === "hibernate") request([args.address]);
+            if (selection().length) select([]);
+            if (command === "hibernate") request(args.addresses);
+            else if (command === "wake") requestWake(args.addresses);
+            else if (command === "forget") forget(args.address);
+            else if (command === "pin") for (const terminal of args.addresses) run("terminal.pin", { terminal, pinned: args.pinned });
             else if (command === "move") openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 360, props: { moveMenu: args.tab } });
             else command === "pane.close" ? closePane(args.pane) : run(command, args);
           })
-          .child(svg(icon === "moon" ? "mods/agents-plus/moon.svg" : `mods/workspace-chrome/${icon}.svg`).size(14).flex_none().text_color(t.muted))
+          .child(svg(icon === "moon" || icon === "sun" ? `mods/agents-plus/${icon}.svg` : `mods/workspace-chrome/${icon}.svg`).size(14).flex_none().text_color(t.muted))
           .child(div().flex_1().child(label)))));
   }
 
@@ -458,6 +538,8 @@ export default class Agents extends View {
     if (props()?.agentMenu) return this.agentMenu(t);
     if (props()?.tabMenu) return this.tabMenu(t);
     if (props()?.moveMenu) return this.moveMenu(t);
+    if (props()?.hoursMenu) return this.hoursMenu(t);
+    if (props()?.manyMenu) return this.manyMenu(t);
     if (this.header) return this.header.render();
     const collapsed = narrow();
     const sort = sortOf();
@@ -469,6 +551,7 @@ export default class Agents extends View {
     const shown = focused()?.agent;
     const now = Date.now();
     this.track(list, now);
+    const picked = new Set(selection());
     // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
     // it, it gets no row of its own, unless it's pinned.
     const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
@@ -588,6 +671,7 @@ export default class Agents extends View {
         .items_center()
         .gap(9)
         .when(a.focused, (el) => el.bg(t.selected))
+        .when(picked.has(a.address), (el) => el.bg(t.accent + "2e"))
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_hover((on, cx) => {
@@ -595,7 +679,7 @@ export default class Agents extends View {
           else if (this.hovered === a.address) this.hovered = null;
           cx.notify();
         })
-        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_click((e) => this.pick(e, a.address, () => run("pane.focus", { pane: a.pane })))
         .on_mouse_down("right", () => this.menu(a.address))
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el.on_click((_e, cx) => {
@@ -654,28 +738,40 @@ export default class Agents extends View {
     const asleep = collapsed ? [] : hibernated(all).sort((x, y) => y.sleepAt - x.sleepAt);
     const spaceOf = new Map(asleep.length ? spaces().flatMap((s) => s.tabs.map((x) => [x.id, s.name])) : []);
     const tabOf = new Map(asleep.length ? panes().map((p) => [p.terminal, p.tab]) : []);
-    const sleepRow = (k) => h_flex()
-      .id(`zz-${k.address}`)
-      .px(8)
-      .h(30)
-      .flex_none()
-      .rounded(8)
-      .items_center()
-      .gap(9)
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .tooltip("Click to wake it")
-      .on_click((_e, cx) => { run("pane.focus", { terminal: k.address }); this.hibernator?.wake(cx, k.address); })
-      .child(svg("mods/agents-plus/moon.svg").size(14).mx(1).flex_none().text_color(t.dim))
-      .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-        .child(div().min_w(0).max_w(120).truncate().text_color(t.muted).child(spaceOf.get(tabOf.get(k.address)) ?? k.address))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${k.sleepTitle}`)))
-      .when(k.sleepAt > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - k.sleepAt))));
+    // Its own icon and layout, as awake, only dimmer.
+    const sleepRow = (k) => {
+      const tab = tabs.get(tabOf.get(k.address));
+      const waking = isWaking(k.address);
+      const more = tab?.named && tab.name !== k.program?.name && !/^\d+$/.test(tab.name) ? tab.name : k.sleepTitle ?? k.agent.name;
+      return h_flex()
+        .id(`zz-${k.address}`)
+        .px(8)
+        .h(30)
+        .flex_none()
+        .rounded(8)
+        .items_center()
+        .gap(9)
+        .when(focused()?.terminal === k.address, (el) => el.bg(t.selected))
+        .when(picked.has(k.address), (el) => el.bg(t.accent + "2e"))
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(waking ? "Waking\u2026" : `${k.agent.name}, hibernated ${k.sleepAt ? `${duration(now - k.sleepAt)} ago` : "before restart"}. Click to wake it`)
+        .on_click((e) => this.pick(e, k.address, () => { tab ? run("pane.focus", { terminal: k.address }) : this.peek(k.address); requestWake([k.address]); }))
+        .on_mouse_down("right", () => this.menu(k.address))
+        .child(div().flex_none().opacity(0.55).child(icon(k.agent, 16, t.foreground)))
+        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+          .child(div().min_w(0).max_w(120).truncate().text_color(t.muted).child(spaceOf.get(tabOf.get(k.address)) ?? k.cwd?.split("/").pop() ?? k.address))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`)))
+        .when(!waking && k.sleepAt > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - k.sleepAt))))
+        .when(waking, (el) => el.child(this.status(t, { status: "working" })));
+    };
     const zz = { id: "hibernated", label: "Hibernated", status: null, members: asleep };
     const rows = collapsed
       ? list.flatMap(withKids)
       : [...groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]),
         ...(asleep.length ? [header(zz), ...(this.folded.has(zz.id) ? [] : asleep.map(sleepRow))] : [])];
+    // What Shift+click ranges over: the rows shown, top to bottom.
+    this.order = [...groups.filter((g) => !this.folded.has(g.id)).flatMap((g) => g.members), ...(this.folded.has(zz.id) ? [] : asleep)].map((a) => a.address);
 
     return v_flex()
       .size_full()
@@ -694,15 +790,21 @@ export default class Agents extends View {
             .flex_none()
             .items_center()
             .justify_between()
-            .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Agents"))
+            .child(picked.size
+              ? div().id("ag-picked").text_size(11.5).font_medium().text_color(t.accent).cursor_pointer()
+                .tooltip("Right-click one for the menu. Click here to clear").on_click(() => select([])).child(`${picked.size} selected \u00d7`)
+              : div().id("ag-title").text_size(11.5).font_medium().text_color(t.dim)
+                .tooltip(`Right-click: hibernate idle agents (${hours() ? `after ${hours()}h` : "off"}). Ctrl+click agents to select several`)
+                .on_mouse_down("right", () => openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 70, props: { hoursMenu: true } }))
+                .child("Agents"))
             .child(
               div()
                 .id("ag-sort")
                 .text_size(11)
                 .text_color(t.dim)
                 .hover((s) => s.text_color(t.foreground))
-                .on_click(() => openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 172, props: { sortMenu: true } }))
-                .tooltip(`Sort agents: ${sort.label}. Hibernate: ${hours() ? `after ${hours()}h` : "off"}`)
+                .on_click(() => openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 110, props: { sortMenu: true } }))
+                .tooltip(`Sort agents: ${sort.label}`)
                 .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14)),
             ),
         ),
