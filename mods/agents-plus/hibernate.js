@@ -79,6 +79,16 @@ for f in "$HOME"/.claude/projects/*/"$2".jsonl; do
   [ -s "$f" ] && echo saved && grep -qE '"type":"tool_use","id":"[^"]*","name":"(ScheduleWakeup|CronCreate)"' "$f" && echo timer
 done; true`;
 
+// The screen with its colors, which `hc read` leaves out. Watching only: never types or resizes.
+const PAINT = `timeout 1 hc attach --observe "$1" </dev/null; true`;
+
+// What the person typed on the prompt line. Claude's own suggestion there is dim, so it goes.
+function typed({ stdout }) {
+  const line = stdout.replace(/\x1b\[2m[^\x1b]*/g, "").split("\r\n")
+    .map((x) => x.replace(/\x1b\[[^A-Za-z]*[A-Za-z]/g, "")).findLast((x) => x.startsWith("❯"));
+  return line === undefined ? "?" : line.slice(1);
+}
+
 // Ends the agent. Returns null, or why it was left running. auto: nobody asked for this one.
 async function hibernate(cx, address, auto, idleMs) {
   const info = await get(address);
@@ -94,7 +104,8 @@ async function hibernate(cx, address, auto, idleMs) {
   if (auto && /^timer$/m.test(probe)) return "it uses timers";
   // Text after the last prompt mark is an unsent draft. No mark: a dialog is open.
   const prompt = (await hc(["read", address])).stdout.split("\n").findLast((x) => x.startsWith("❯"));
-  if (prompt === undefined || prompt.slice(1).trim()) return "its prompt isn't empty";
+  if (prompt === undefined) return "it's asking something";
+  if (prompt.slice(1).trim() && typed(await exec("sh", ["-c", PAINT, "sh", address])).trim()) return "its prompt has unsent text";
   // Focus may have moved here while we looked.
   if (auto && focused()?.terminal === address) return "it has the focus";
 
