@@ -6,7 +6,7 @@ Herdr's agents list, plus more. Right-click any agent to open, pin, rename or cl
 
 ## What you see
 
-- The sidebar's agents list: the same grouping, rows, status marks, pins and sort popup as Herdr's own `agents` mod (0.1.16), plus one state, **Monitoring**: the working spinner in sky blue (`#89dceb`, herdr-mobile's), turning slower (2400 ms), and in priority sort its own `Monitoring` section between Working and Idle.
+- The sidebar's agents list: the same grouping, rows, status marks, pins and sort popup as Herdr's own `agents` mod (0.1.21), plus one state, **Monitoring**: the working spinner in sky blue (`#89dceb`, herdr-mobile's), turning slower (2400 ms), and in priority sort its own `Monitoring` section between Working and Idle.
 - Right-click an agent row (expanded, collapsed rail, or a sub-agent row) and a 200px popup opens at the pointer, in `popover` with 12.8px text and 31px rows rounded 7px, `hover` on hover, a 14px `muted` icon from `mods/workspace-chrome/` before each label:
   - **Open** (`terminal.svg`)
   - **Pin to the top** / **Unpin** (`pin.svg` / `pin-off.svg`), agents only
@@ -49,7 +49,7 @@ Herdr's agents list, plus more. Right-click any agent to open, pin, rename or cl
 
 ## Built from
 
-- **One mod**, `mods/agents-plus/`: a clone of Herdr's shipped `agents` mod (`mod.clone {name: "agents", as: "agents-plus"}`, version 0.1.16) with these changes:
+- **One mod**, `mods/agents-plus/`: a clone of Herdr's shipped `agents` mod (`mod.clone {name: "agents", as: "agents-plus"}`, version 0.1.21) with these changes:
   - `menu(address)` opens itself as a popup: `openOverlay({mod: "agents-plus", kind: "popup", width: 200, height: 200, props: {agentMenu: address}})`, the way the shipped mod opens its sort popup (`props: {sortMenu: true}`).
   - `moveTab(cx, from, tab, to)`: Herdr's `tab.move` stays inside a space, so it runs `terminal.park` on each of the tab's terminals, waits until none has a pane, sets `herdr.space` / `herdr.tab` with `hc label` (ids without the `<machine>/` prefix; an unknown id makes a new tab or space), waits for the panes, then restores the name. On failure it runs `terminal.keep` on any terminal left without a pane and posts an error. `moveMenu(t)` draws the list for `props: {moveMenu: <tab id>}` copies and closes its popup last, since its tasks stop with it.
   - `init` returns early for `agentMenu`, `tabMenu` and `moveMenu` copies as for `sortMenu`; `render` draws `agentMenu(t)` for them.
@@ -67,7 +67,15 @@ Herdr's agents list, plus more. Right-click any agent to open, pin, rename or cl
 
 - `agent-resume` drops its own record 10 s after an agent exits, so hibernation can't rely on its labels.
 - A session started in the home folder asks to trust the folder each time it wakes: Claude Code never remembers that one.
-- It's a copy of Herdr's `agents` mod: Herdr's later fixes to that mod don't reach it. Rebuild it from this recipe on a newer Herdr (clone again, reapply the changes).
+- `main.js` and `header.js` are copies of Herdr's `agents` and `sheet-pane` mods, so Herdr's updates don't reach them by themselves. `vanilla/` holds the originals they were last merged with (0.1.21). After a Herdr update, in this folder:
+
+  ```sh
+  M=~/.config/herdr-app/mods
+  git merge-file mods/agents-plus/main.js vanilla/agents.js $M/agents/main.js && cp $M/agents/main.js vanilla/agents.js
+  git merge-file mods/agents-plus/header.js vanilla/sheet-pane.js $M/sheet-pane/main.js && cp $M/sheet-pane/main.js vanilla/sheet-pane.js
+  ```
+
+  If one reports conflicts, settle them, then run its `cp`. End with `herdr-app check mods/agents-plus` and update the version in `mod.json`.
 - The Alt keys take these chords from terminal programs (Alt+B is no longer word-back in the shell; Ctrl+← still is). Alt+↑/↓ replace Herdr's default space switching (Ctrl+Shift+PageUp/PageDown still switch spaces); Alt+J/K in a terminal replace pane focus (Ctrl+Alt+arrows still focus). Ask before replacing keys the person already uses.
   - Busy agents (`scanBusy`, every 5 s while the window is visible and some local non-Claude agent is idle or done): herdr-core puts `HC_TERMINAL_ID=<address>` in the environment of everything started from a terminal, so one `grep -a -o -z '^HC_TERMINAL_ID=…' /proc/[0-9]*/environ` maps processes to terminals and one `ps -eo pid=,stat=,args=` names them. A terminal is busy when a non-zombie process with its id runs that isn't its shell or agent (`hc get <t> --json` `pid` and `foreground.pid`, cached until the agent's pid is gone), a helper named after the agent's binary (`opencode-pty`, `codex app-server`), a shell, anything with `mcp` in its command line, a JS runtime (`node`, `npm`, `npx`, `bun`, `deno`) or a language server. `render` marks those `terminals()` entries `busy: true` before `monitoring(k)` reads them.
 - Monitoring reads Claude Code's own reports (a background shell's `records` entry, or its "still running" wording while working) and, for other local agents, their processes. Don't walk the process tree: OpenCode runs commands in one `opencode serve --service` that the first OpenCode started and every later one shares, so a command sits outside its terminal's tree; the environment still names its terminal. A background job run by a JS runtime, or anything an agent left running on purpose (a dev server), counts the same way: a dev server shows as Monitoring until it stops. Agents on other machines aren't scanned. Space and tab rings and the status bar come from other mods and still say working.
