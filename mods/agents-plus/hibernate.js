@@ -2,8 +2,8 @@
 // the person asks (the pane header's Wake, or its row in the list). The command is a label on the terminal, so it outlives this
 // app and a reboot. Only local Claude Code is ended: its session file says for certain when it's idle.
 //
-// After a reboot, a session of any agent the agent-resume mod recorded counts as hibernated too, if that
-// mod's own auto resume is off: each wakes when asked instead of all of them at once.
+// After a reboot, a session of any agent that was recorded (record.js) counts as hibernated too:
+// each wakes when asked instead of all of them at once.
 
 import { terminals, panes, focused, shared, setShared, hc, exec, readTextFile, home, notify } from "herdr";
 
@@ -30,22 +30,22 @@ export const isWaking = (address) => {
   return Boolean(w?.addresses?.includes(address)) && Date.now() - w.at < 15000;
 };
 
-// The agents agent-resume records. Icons as in Herdr's program table: a hibernated
+// The agents record.js records. app: what each reports as its name. Icons as in Herdr's program table: a hibernated
 // terminal's own `program` is its shell.
-const AGENTS = {
-  claude: { name: "Claude Code", icon: "icons/claude.svg", tint: false, resume: "claude {args} --resume {id}" },
-  codex: { name: "Codex", icon: "icons/codex.svg", tint: false, resume: "codex resume {args} {id}" },
-  agy: { name: "Antigravity", icon: "icons/antigravity.svg", tint: false, resume: "agy {args} --conversation {id}" },
-  opencode: { name: "OpenCode", icon: "icons/opencode.svg", tint: true, resume: "opencode {args} --session {id}" },
+export const AGENTS = {
+  claude: { name: "Claude Code", app: "claude-code", icon: "icons/claude.svg", tint: false, resume: "claude {args} --resume {id}" },
+  codex: { name: "Codex", app: "codex", icon: "icons/codex.svg", tint: false, resume: "codex resume {args} {id}" },
+  agy: { name: "Antigravity", app: "antigravity", icon: "icons/antigravity.svg", tint: false, resume: "agy {args} --conversation {id}" },
+  opencode: { name: "OpenCode", app: "opencode", icon: "icons/opencode.svg", tint: true, resume: "opencode {args} --session {id}" },
 };
 
-const local = (k) => k.state === "live" && !k.address.includes("/");
+export const local = (k) => k.state === "live" && !k.address.includes("/");
 export const canHibernate = (k) => local(k) && k.program?.key === "claude" && (k.status === "idle" || k.status === "done");
 
 function command(l) {
   if (l?.[CMD]) return l[CMD];
   const agent = AGENTS[l?.["resume.agent"]];
-  if (!agent || shared("agent-resume.config")?.enabled !== false) return null;
+  if (!agent) return null;
   const id = l["resume.session"] ?? "", args = l["resume.args"] ?? "";
   if (!/^[\w-]+$/.test(id) || !/^[\w.:/= -]*$/.test(args)) return null;
   return agent.resume.replace("{args}", args).replace("{id}", id).replace(/\s+/g, " ");
@@ -61,12 +61,12 @@ export const hibernated = (all) => all.filter((k) => local(k) && !k.status && co
   }));
 
 // Stops listing it. The conversation stays on disk.
-export const forget = (address) => hc(["label", address, ...[CMD, TITLE, AT, "resume.agent", "resume.session", "resume.pid", "resume.args", "resume.tried"].map((k) => `${k}=`)]);
+export const forget = (address) => hc(["label", address, ...[CMD, TITLE, AT, "resume.agent", "resume.session", "resume.pid", "resume.args"].map((k) => `${k}=`)]);
 
 // The title Claude Code gave a conversation, or the one the person did.
 const TITLES = String.raw`for k in customTitle aiTitle; do grep -ohE '"'$k'":"([^"\\]|\\.)*"' "$HOME"/.claude/projects/*/"$1".jsonl | tail -n 1; done`;
 
-async function get(address) {
+export async function get(address) {
   const r = await hc(["get", address, "--json"]);
   return r.code === 0 ? JSON.parse(r.stdout) : null;
 }

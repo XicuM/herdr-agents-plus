@@ -4,6 +4,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, exec, hc, checking, notify } from "herdr";
 import { Hibernator, hibernated, canHibernate, request, requestWake, isWaking, forget, hours, setHours, HOUR_STEPS } from "./hibernate.js";
+import { Recorder } from "./record.js";
 import { Header } from "./header.js";
 
 function find(node, id) {
@@ -169,6 +170,7 @@ export default class Agents extends View {
     if (checking()) return;
     cx.timer.every(5000, (cx) => this.scanBusy(cx));
     this.hibernator = new Hibernator(cx, monitoring);
+    this.recorder = new Recorder(cx);
     select([]);
   }
 
