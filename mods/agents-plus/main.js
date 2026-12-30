@@ -3,6 +3,8 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, exec, hc, checking, notify } from "herdr";
+import { Hibernator, hibernated, canHibernate, request, hours, setHours, HOUR_STEPS } from "./hibernate.js";
+import { Header } from "./header.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -141,6 +143,7 @@ function icon(p, size, color) {
 export default class Agents extends View {
   init(_props, cx) {
     if (props()?.sortMenu || props()?.agentMenu || props()?.tabMenu || props()?.moveMenu) return;
+    if (props()?.pane) { this.header = new Header(cx); return; }
     this.folded = new Set();
     // Each agent's last state and when it changed (ms), kept across restarts.
     try { this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}"); } catch { this.changed = {}; }
@@ -156,7 +159,9 @@ export default class Agents extends View {
     });
     this.busy = new Set();
     this.agentOf = new Map();
-    if (!checking()) cx.timer.every(5000, (cx) => this.scanBusy(cx));
+    if (checking()) return;
+    cx.timer.every(5000, (cx) => this.scanBusy(cx));
+    this.hibernator = new Hibernator(cx, monitoring);
   }
 
   // OpenCode ends its turn, saying idle, while a command it started runs on in a
@@ -277,12 +282,26 @@ export default class Agents extends View {
         })
         .child(svg(`mods/workspace-chrome/${s.icon}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().child(s.label))
-        .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))));
+        .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))))
+      .child(div().px(8).pt(8).pb(6).text_size(11).text_color(t.dim).child("Hibernate when idle for"))
+      .child(h_flex().px(4).pb(4).gap(2).children(HOUR_STEPS.map((h) => div()
+        .id(`hib-${h}`)
+        .flex_1()
+        .h(26)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(6)
+        .text_color(h === hours() ? t.foreground : t.muted)
+        .when(h === hours(), (el) => el.bg(t.selected))
+        .hover((el) => el.bg(t.hover))
+        .on_click(() => setHours(h))
+        .child(h ? `${h}h` : "Off"))));
   }
 
   // Right-click on an agent: like the spaces menu. Close ends the agent's pane, or a sub-agent's terminal.
   menu(address) {
-    openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 200, props: { agentMenu: address } });
+    openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 231, props: { agentMenu: address } });
   }
 
   agentMenu(t) {
@@ -295,6 +314,7 @@ export default class Agents extends View {
         ["Rename tab", "square-pen", ["tab.rename", { id: a.tab }]],
         ["Move tab to\u2026", "layers", ["move", { tab: a.tab }]],
       ] : []),
+      ...(terminals().some((k) => k.address === address && canHibernate(k) && !monitoring(k)) ? [["Hibernate", "moon", ["hibernate", { address }]]] : []),
       ["Close", "x", a ? ["pane.close", { pane: a.pane }] : ["terminal.kill", { terminal: address }]],
     ];
     return this.itemMenu(t, items);
@@ -331,10 +351,11 @@ export default class Agents extends View {
           .hover((el) => el.bg(t.hover))
           .on_click(() => {
             closeOverlay(props().overlay);
-            if (command === "move") openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 360, props: { moveMenu: args.tab } });
+            if (command === "hibernate") request([args.address]);
+            else if (command === "move") openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 360, props: { moveMenu: args.tab } });
             else command === "pane.close" ? closePane(args.pane) : run(command, args);
           })
-          .child(svg(`mods/workspace-chrome/${icon}.svg`).size(14).flex_none().text_color(t.muted))
+          .child(svg(icon === "moon" ? "mods/agents-plus/moon.svg" : `mods/workspace-chrome/${icon}.svg`).size(14).flex_none().text_color(t.muted))
           .child(div().flex_1().child(label)))));
   }
 
@@ -437,6 +458,7 @@ export default class Agents extends View {
     if (props()?.agentMenu) return this.agentMenu(t);
     if (props()?.tabMenu) return this.tabMenu(t);
     if (props()?.moveMenu) return this.moveMenu(t);
+    if (this.header) return this.header.render();
     const collapsed = narrow();
     const sort = sortOf();
     const all = terminals().map((k) => (this.busy?.has(k.address) ? { ...k, busy: true } : k));
@@ -628,9 +650,32 @@ export default class Agents extends View {
           .when(!byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
           .child(svg("mods/workspace-chrome/chevron-right.svg").size(11).flex_none().text_color(t.dim)));
     };
+    // Hibernated agents have no status, so agents() leaves them out. A click wakes one.
+    const asleep = collapsed ? [] : hibernated(all).sort((x, y) => y.sleepAt - x.sleepAt);
+    const spaceOf = new Map(asleep.length ? spaces().flatMap((s) => s.tabs.map((x) => [x.id, s.name])) : []);
+    const tabOf = new Map(asleep.length ? panes().map((p) => [p.terminal, p.tab]) : []);
+    const sleepRow = (k) => h_flex()
+      .id(`zz-${k.address}`)
+      .px(8)
+      .h(30)
+      .flex_none()
+      .rounded(8)
+      .items_center()
+      .gap(9)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip("Click to wake it")
+      .on_click((_e, cx) => { run("pane.focus", { terminal: k.address }); this.hibernator?.wake(cx, k.address); })
+      .child(svg("mods/agents-plus/moon.svg").size(14).mx(1).flex_none().text_color(t.dim))
+      .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+        .child(div().min_w(0).max_w(120).truncate().text_color(t.muted).child(spaceOf.get(tabOf.get(k.address)) ?? k.address))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${k.sleepTitle}`)))
+      .when(k.sleepAt > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - k.sleepAt))));
+    const zz = { id: "hibernated", label: "Hibernated", status: null, members: asleep };
     const rows = collapsed
       ? list.flatMap(withKids)
-      : groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);
+      : [...groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]),
+        ...(asleep.length ? [header(zz), ...(this.folded.has(zz.id) ? [] : asleep.map(sleepRow))] : [])];
 
     return v_flex()
       .size_full()
@@ -656,13 +701,13 @@ export default class Agents extends View {
                 .text_size(11)
                 .text_color(t.dim)
                 .hover((s) => s.text_color(t.foreground))
-                .on_click(() => openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
-                .tooltip(`Sort agents: ${sort.label}`)
+                .on_click(() => openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 172, props: { sortMenu: true } }))
+                .tooltip(`Sort agents: ${sort.label}. Hibernate: ${hours() ? `after ${hours()}h` : "off"}`)
                 .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14)),
             ),
         ),
       )
-      .when(list.length === 0 && !collapsed, (el) =>
+      .when(list.length === 0 && asleep.length === 0 && !collapsed, (el) =>
         el.child(div().px(12).text_size(12).text_color(t.dim).child("No agent status yet. Agents show up here when they report their status. Older versions and agents inside tmux may not.")),
       )
       .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar().mode("always").children(rows))
