@@ -67,8 +67,6 @@ export class Header {
       .on_click(() => run("pane.focus", { pane }))
       .child(icon(k.agent, 14, t.foreground))
       .child(div().flex_none().font_medium().text_color(t.foreground).child(k.agent.name))
-      .child(div().flex_none().text_color(t.muted).child(`Hibernated ${k.sleepAt ? ago(k.sleepAt) : "before restart"}`))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(k.sleepTitle ?? ""))
       .child(div()
         .id(`ph-wake-${pane}`)
         .flex_none()
@@ -89,7 +87,9 @@ export class Header {
           run("pane.focus", { pane });
           requestWake([k.address]);
         })
-        .child(waking ? "Waking\u2026" : "Wake"));
+        .child(waking ? "Waking\u2026" : "Wake"))
+      .child(div().flex_none().text_color(t.muted).child(`Hibernated ${k.sleepAt ? ago(k.sleepAt) : "before restart"}`))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(k.sleepTitle ?? ""));
   }
 
   button(t, id, icon, command, args) {
