@@ -1,13 +1,14 @@
-// Hibernation: ends an idle Claude Code, keeps its shell, and types its resume command when
-// the person asks (the pane header's Wake, or its row in the list). The command is a label on the terminal, so it outlives this
-// app and a reboot. Only local Claude Code is ended: its session file says for certain when it's idle.
+// Hibernation: ends an idle recorded agent (Claude Code, Codex, Antigravity, OpenCode), keeps its shell,
+// and types its resume command when the person asks (the pane header's Wake, or its row in the list). The
+// command is a label on the terminal, so it outlives this app and a reboot. Claude Code additionally uses its
+// session file and transcript checks.
 //
 // After a reboot, a session of any agent that was recorded (record.js) counts as hibernated too:
 // each wakes when asked instead of all of them at once.
 
 import { terminals, panes, focused, shared, setShared, hc, exec, readTextFile, home, notify } from "herdr";
 
-const CMD = "hibernate.cmd", TITLE = "hibernate.title", AT = "hibernate.at";
+const CMD = "hibernate.cmd", AGENT = "hibernate.agent", TITLE = "hibernate.title", AT = "hibernate.at";
 const HOURS = "agents-plus.hibernate-hours";
 const REQUEST = "agents-plus.hibernate-request";
 const WAKE = "agents-plus.wake-request";
@@ -40,7 +41,8 @@ export const AGENTS = {
 };
 
 export const local = (k) => k.state === "live" && !k.address.includes("/");
-export const canHibernate = (k) => local(k) && k.program?.key === "claude" && (k.status === "idle" || k.status === "done");
+const agentId = (k) => Object.keys(AGENTS).find((id) => AGENTS[id].app === k.report?.app || id === k.program?.key);
+export const canHibernate = (k) => local(k) && Boolean(agentId(k)) && (k.status === "idle" || k.status === "done");
 
 function command(l) {
   if (l?.[CMD]) return l[CMD];
@@ -55,13 +57,13 @@ function command(l) {
 export const hibernated = (all) => all.filter((k) => local(k) && !k.status && command(k.labels))
   .map((k) => ({
     ...k,
-    agent: AGENTS[k.labels[CMD] ? "claude" : k.labels["resume.agent"]],
+    agent: AGENTS[k.labels[AGENT] || (k.labels[CMD] ? "claude" : k.labels["resume.agent"])],
     sleepTitle: k.labels[TITLE] || shared(ASLEEP)?.[k.address]?.title || null,
     sleepAt: Number(k.labels[AT]) || 0,
   }));
 
 // Stops listing it. The conversation stays on disk.
-export const forget = (address) => hc(["label", address, ...[CMD, TITLE, AT, "resume.agent", "resume.session", "resume.pid", "resume.args"].map((k) => `${k}=`)]);
+export const forget = (address) => hc(["label", address, ...[CMD, AGENT, TITLE, AT, "resume.agent", "resume.session", "resume.pid", "resume.args"].map((k) => `${k}=`)]);
 
 // The title Claude Code gave a conversation, or the one the person did.
 const TITLES = String.raw`for k in customTitle aiTitle; do grep -ohE '"'$k'":"([^"\\]|\\.)*"' "$HOME"/.claude/projects/*/"$1".jsonl | tail -n 1; done`;
@@ -90,22 +92,51 @@ function typed({ stdout }) {
 }
 
 // Ends the agent. Returns null, or why it was left running. auto: nobody asked for this one.
-async function hibernate(cx, address, auto, idleMs) {
+async function hibernate(cx, address, auto, idleMs, skip, idleAt) {
+  const term = terminals().find((k) => k.address === address);
   const info = await get(address);
   const fg = info?.foreground;
+  const id = (term && agentId(term)) || Object.keys(AGENTS).find((x) => AGENTS[x].app === info?.report?.app) || info?.labels?.["resume.agent"];
+  if (!id) return "this agent can't be hibernated";
+
+  if (id === "claude") {
+    // Without a shell under it, its terminal would end with it.
+    if (fg?.name !== "claude" || fg.pid === info.pid) return "it has no shell to go back to";
+    let s;
+    try { s = JSON.parse(await readTextFile(`${home()}/.claude/sessions/${fg.pid}.json`)); } catch { return "its session is unknown"; }
+    if (s.status !== "idle" || Date.now() - s.statusUpdatedAt < idleMs) return "it isn't idle";
+    const probe = (await exec("sh", ["-c", PROBE, "sh", String(fg.pid), s.sessionId])).stdout;
+    if (/^child [^Z]\S*\s+(ba|z|fi|da)?sh$/m.test(probe)) return "a command it started is still running";
+    if (!/^saved$/m.test(probe)) return "it has no conversation yet";
+    if (auto && /^timer$/m.test(probe)) return "it uses timers";
+    // Text after the last prompt mark is an unsent draft. No mark: a dialog is open.
+    const prompt = (await hc(["read", address])).stdout.split("\n").findLast((x) => x.startsWith("❯"));
+    if (prompt === undefined) return "it's asking something";
+    if (prompt.slice(1).trim() && typed(await exec("sh", ["-c", PAINT, "sh", address])).trim()) return "its prompt has unsent text";
+    // Focus may have moved here while we looked.
+    if (auto && focused()?.terminal === address) return "it has the focus";
+
+    await exec("kill", ["-TERM", String(fg.pid)]);
+    for (let i = 0; (await exec("test", ["-e", `/proc/${fg.pid}`])).code === 0; i++) {
+      if (i === 40) return "it didn't quit";
+      await cx.sleep(250);
+    }
+    await cx.sleep(300);
+    // Claude prints its resume command, flags included; a narrow pane wraps it.
+    const text = (await hc(["read", address, "--lines", "40"])).stdout.split("Resume this session with:").pop().replace(/\n/g, "");
+    const line = text.match(/^\s*(claude .*?--resume [0-9a-f-]{36})/)?.[1];
+    const cmd = line?.endsWith(s.sessionId) ? line : `claude --resume ${s.sessionId}`;
+    await hc(["label", address, `${CMD}=${cmd}`, `${AGENT}=claude`, `${TITLE}=${s.name ?? info.title ?? ""}`, `${AT}=${Date.now()}`]);
+    return null;
+  }
+
   // Without a shell under it, its terminal would end with it.
-  if (fg?.name !== "claude" || fg.pid === info.pid) return "it has no shell to go back to";
-  let s;
-  try { s = JSON.parse(await readTextFile(`${home()}/.claude/sessions/${fg.pid}.json`)); } catch { return "its session is unknown"; }
-  if (s.status !== "idle" || Date.now() - s.statusUpdatedAt < idleMs) return "it isn't idle";
-  const probe = (await exec("sh", ["-c", PROBE, "sh", String(fg.pid), s.sessionId])).stdout;
-  if (/^child [^Z]\S*\s+(ba|z|fi|da)?sh$/m.test(probe)) return "a command it started is still running";
-  if (!/^saved$/m.test(probe)) return "it has no conversation yet";
-  if (auto && /^timer$/m.test(probe)) return "it uses timers";
-  // Text after the last prompt mark is an unsent draft. No mark: a dialog is open.
-  const prompt = (await hc(["read", address])).stdout.split("\n").findLast((x) => x.startsWith("❯"));
-  if (prompt === undefined) return "it's asking something";
-  if (prompt.slice(1).trim() && typed(await exec("sh", ["-c", PAINT, "sh", address])).trim()) return "its prompt has unsent text";
+  if (!fg?.pid || fg.pid === info.pid) return "it has no shell to go back to";
+  if (info.status !== "idle" && info.status !== "done") return "it isn't idle";
+  if (auto && Date.now() - idleAt(address) < idleMs) return "it isn't idle";
+  if (term && skip(term)) return "a command it started is still running";
+  const cmd = command(info.labels);
+  if (!cmd || info.labels?.["resume.agent"] !== id) return "its session is unknown";
   // Focus may have moved here while we looked.
   if (auto && focused()?.terminal === address) return "it has the focus";
 
@@ -115,17 +146,15 @@ async function hibernate(cx, address, auto, idleMs) {
     await cx.sleep(250);
   }
   await cx.sleep(300);
-  // Claude prints its resume command, flags included; a narrow pane wraps it.
-  const text = (await hc(["read", address, "--lines", "40"])).stdout.split("Resume this session with:").pop().replace(/\n/g, "");
-  const line = text.match(/^\s*(claude .*?--resume [0-9a-f-]{36})/)?.[1];
-  const cmd = line?.endsWith(s.sessionId) ? line : `claude --resume ${s.sessionId}`;
-  await hc(["label", address, `${CMD}=${cmd}`, `${TITLE}=${s.name ?? info.title ?? ""}`, `${AT}=${Date.now()}`]);
+  const title = info.title && info.title !== address && !/^t\d+$/.test(info.title) ? info.title : "";
+  await hc(["label", address, `${CMD}=${cmd}`, `${AGENT}=${id}`, `${TITLE}=${title}`, `${AT}=${Date.now()}`]);
   return null;
 }
 
 export class Hibernator {
-  constructor(cx, skip) {
+  constructor(cx, skip, idleAt = () => 0) {
     this.skip = skip; // address -> true: never on its own (monitoring)
+    this.idleAt = idleAt;
     this.waking = new Map(); // address -> when its command was typed
     this.clearing = new Set(); // addresses whose labels are being removed
     this.titles = new Map(); // session -> title, null while unknown
@@ -141,7 +170,7 @@ export class Hibernator {
     for (const k of terminals()) if (k.status && k.labels?.[CMD] && Date.now() - k.labels[AT] > 30000 && !this.clearing.has(k.address)) {
       this.clearing.add(k.address);
       cx.spawn(async () => {
-        try { await hc(["label", k.address, `${CMD}=`, `${TITLE}=`, `${AT}=`]); } finally { this.clearing.delete(k.address); }
+        try { await hc(["label", k.address, `${CMD}=`, `${AGENT}=`, `${TITLE}=`, `${AT}=`]); } finally { this.clearing.delete(k.address); }
       });
     }
     const w = shared(WAKE);
@@ -192,7 +221,7 @@ export class Hibernator {
       try {
         for (const address of addresses) {
           let why;
-          try { why = await hibernate(cx, address, auto, idleMs); } catch (e) { why = String(e.message ?? e); }
+          try { why = await hibernate(cx, address, auto, idleMs, this.skip, this.idleAt); } catch (e) { why = String(e.message ?? e); }
           if (why && !auto) notify({ title: "Agent left running", body: `${terminals().find((k) => k.address === address)?.title ?? address}: ${why}.`, level: "info" });
         }
       } finally {

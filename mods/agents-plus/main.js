@@ -169,7 +169,11 @@ export default class Agents extends View {
     this.agentOf = new Map();
     if (checking()) return;
     cx.timer.every(5000, (cx) => this.scanBusy(cx));
-    this.hibernator = new Hibernator(cx, monitoring);
+    this.hibernator = new Hibernator(
+      cx,
+      (k) => monitoring(k) || this.busy.has(k.address),
+      (address) => this.changed[address]?.s === "idle" ? this.changed[address].at : Date.now(),
+    );
     this.recorder = new Recorder(cx);
     select([]);
   }
