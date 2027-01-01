@@ -9,6 +9,9 @@ import { codexSessions, matchCodex } from "./codex.js";
 
 // Without a status for this long, it exited. In a shutdown agents can end well before their shells.
 const EXIT_MS = 10000;
+// herdr-core can bring Codex back in a new shell within a second, unseen here, and no hook
+// records it again: look at its shell this often.
+const SHELL_MS = 30000;
 
 const label = (address, labels) => hc(["label", address, ...Object.entries(labels).map(([k, v]) => `resume.${k}=${v}`)]);
 const drop = (address) => label(address, { agent: "", session: "", pid: "", args: "" });
@@ -17,6 +20,7 @@ export class Recorder {
   constructor(cx) {
     this.since = new Map(); // address -> when its agent started, 0 if before this mod
     this.quiet = new Map(); // address -> when its agent's status went away
+    this.checked = new Map(); // address -> when its shell was last looked at
     cx.timer.every(3000, (cx) => {
       if (this.busy) return;
       this.busy = true;
@@ -40,8 +44,9 @@ export class Recorder {
           const info = await get(address);
           if (info) await label(address, { agent: "codex", session: "", pid: info.pid, args: "" });
         } else if (runs && recorded && runs !== recorded) await drop(address);
-        else if (started && recorded) {
-          // Woken after a reboot: its shell is a new one.
+        else if (recorded && (started || (runs === "codex" && now - (this.checked.get(address) ?? 0) >= SHELL_MS))) {
+          // Back after a restart: its shell is a new one.
+          this.checked.set(address, now);
           const info = await get(address);
           if (info?.status && String(info.pid) !== k.labels["resume.pid"]) await label(address, { pid: info.pid });
         }
@@ -50,6 +55,7 @@ export class Recorder {
         if (now - this.quiet.get(address) < EXIT_MS) continue;
         this.since.delete(address);
         this.quiet.delete(address);
+        this.checked.delete(address);
         const info = recorded && await get(address);
         // Same shell: it exited. A new shell: a restart ended it, so keep the record.
         if (info && !info.status && String(info.pid) === info.labels?.["resume.pid"]) await drop(address);
